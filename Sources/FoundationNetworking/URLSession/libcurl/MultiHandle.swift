@@ -47,6 +47,9 @@ extension URLSession {
         fileprivate var socketReferences: [CFURLSession_socket_t: _SocketReference] = [:]
         fileprivate var timeoutSource: _TimeoutSource? = nil
         private var reentrantInUpdateTimeoutTimer = false
+        /// Set on `queue` right before `rawHandle` is cleaned up. Work that is
+        /// already enqueued by then must not touch `rawHandle` any more.
+        fileprivate var isTornDown = false
         
         init(configuration: URLSession._Configuration, workQueue: DispatchQueue) {
             queue = DispatchQueue(label: "MultiHandle.isolation", target: workQueue)
@@ -109,6 +112,10 @@ fileprivate extension URLSession._MultiHandleImpl {
         // a `SocketSources` which we in turn store inside libcurl's multi handle
         // by means of curl_multi_assign() -- we retain the object fist.
         let action = _SocketRegisterAction(rawValue: CFURLSessionPoll(value: what))
+        // curl_multi_cleanup asks for socket events while it shuts down idle TLS
+        // connections, but it never waits for them. Do not create sources for them:
+        // libcurl 8.10 does not hand them back, and they would outlive the socket.
+        if isTornDown && action.needsSource { return 0 }
         var socketSources = _SocketSources.from(socketSourcePtr: socketSourcePtr)
         if socketSources == nil && action.needsSource {
             let s = _SocketSources()
@@ -289,6 +296,9 @@ fileprivate extension URLSession._MultiHandleImpl {
     }
     /// reads/writes available data given an action
     func readAndWriteAvailableData(on socket: CFURLSession_socket_t) throws {
+        // Removing the easy handles and cleaning up the multi handle can call the
+        // timer callback, which enqueues work that runs after the teardown.
+        guard !isTornDown else { return }
         var runningHandlesCount = Int32(0)
         try lockingForSSLLibraryIfNeeded {
             // Triggers certificate loading, SSL handshake, etc.
@@ -638,6 +648,7 @@ extension URLSession {
             // wrapper isolates `_MultiHandleImpl` so it remains alive during the asynchronous teardown.
             nonisolated(unsafe) let implToTeardown = impl
             implToTeardown.queue.async {
+                implToTeardown.isTornDown = true
                 // C.f.: <https://curl.haxx.se/libcurl/c/curl_multi_cleanup.html>
                 implToTeardown.easyHandles.forEach {
                     try! CFURLSessionMultiHandleRemoveHandle(implToTeardown.rawHandle, $0.rawHandle).asError()
@@ -645,6 +656,7 @@ extension URLSession {
                 lockingForSSLLibraryIfNeeded {
                     try! CFURLSessionMultiHandleDeinit(implToTeardown.rawHandle).asError()
                 }
+                implToTeardown.timeoutSource = nil
             }
         }
 
