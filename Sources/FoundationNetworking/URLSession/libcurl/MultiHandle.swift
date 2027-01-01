@@ -530,12 +530,32 @@ fileprivate class _SocketSources {
     var readSource: DispatchSource?
     var writeSource: DispatchSource?
 
+#if !os(Windows)
+    /// A duplicate of libcurl's file descriptor. The sources watch this one.
+    ///
+    /// Dispatch stops watching a file descriptor some time after `cancel()`, and it
+    /// does so by number. libcurl doesn't wait for that when it closes a descriptor
+    /// without asking `CLOSESOCKETFUNCTION`, like the pipe on which its resolver
+    /// thread reports the end of a name lookup. If another file has the number by
+    /// then, Dispatch stops watching that file, and its own sources never fire again.
+    private var duplicate: CInt?
+
+    private func descriptorToWatch(for socket: CFURLSession_socket_t) -> CInt {
+        if duplicate == nil {
+            let descriptor = fcntl(socket, F_DUPFD_CLOEXEC, 0)
+            if descriptor >= 0 { duplicate = descriptor }
+        }
+        // Out of file descriptors: watching libcurl's own is better than failing.
+        return duplicate ?? socket
+    }
+#endif
+
     func createReadSource(socket: CFURLSession_socket_t, queue: DispatchQueue, handler: DispatchWorkItem) {
         guard readSource == nil else { return }
 #if os(Windows)
         let s = DispatchSource.makeReadSource(handle: HANDLE(bitPattern: Int(socket))!, queue: queue)
 #else
-        let s = DispatchSource.makeReadSource(fileDescriptor: socket, queue: queue)
+        let s = DispatchSource.makeReadSource(fileDescriptor: descriptorToWatch(for: socket), queue: queue)
 #endif
         s.setEventHandler(handler: handler)
         readSource = s as? DispatchSource
@@ -547,7 +567,7 @@ fileprivate class _SocketSources {
 #if os(Windows)
         let s = DispatchSource.makeWriteSource(handle: HANDLE(bitPattern: Int(socket))!, queue: queue)
 #else
-        let s = DispatchSource.makeWriteSource(fileDescriptor: socket, queue: queue)
+        let s = DispatchSource.makeWriteSource(fileDescriptor: descriptorToWatch(for: socket), queue: queue)
 #endif
         s.setEventHandler(handler: handler)
         writeSource = s as? DispatchSource
@@ -574,7 +594,14 @@ fileprivate class _SocketSources {
             }
             source.cancel()
         }
+#if !os(Windows)
+        let duplicate = self.duplicate
+        self.duplicate = nil
+#endif
         cancelHandlerGroup.notify(queue: queue) {
+#if !os(Windows)
+            if let duplicate { close(duplicate) }
+#endif
             handle.endOperation(for: socketReference)
         }
         
